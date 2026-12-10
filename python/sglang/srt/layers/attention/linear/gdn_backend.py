@@ -1,4 +1,5 @@
 import time
+from itertools import accumulate
 from typing import Optional, Tuple, Union
 
 import msgspec
@@ -27,6 +28,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+    GDN_CHUNK_SIZE,
     GDNPrefillGraphMetadata,
     buckets_keep_chunk_o_block_size,
 )
@@ -100,18 +102,26 @@ class GDNMISBatchTensors(msgspec.Struct, frozen=True):
     item_conv_indices: torch.Tensor
     query_has_initial_states: torch.Tensor
     item_has_initial_states: torch.Tensor
+    item_final_state_indices: Optional[torch.Tensor] = None
+
+
+class GDNMISChunkTables(msgspec.Struct, frozen=True):
+    cu_seqlens: torch.Tensor
+    indices: torch.Tensor
+    offsets: torch.Tensor
 
 
 class GDNMISMetadata(msgspec.Struct, frozen=True):
     query_token_indices: torch.Tensor
-    query_cu_seqlens: torch.Tensor
+    query_chunks: GDNMISChunkTables
     query_seq_lens_cpu: list[int]
     query_request_indices: torch.Tensor
     item_token_indices: torch.Tensor
-    item_cu_seqlens: torch.Tensor
+    item_chunks: GDNMISChunkTables
     item_seq_lens_cpu: list[int]
     item_request_indices: torch.Tensor
     batch_tensors: Optional[GDNMISBatchTensors] = None
+    item_conv_blocks: Optional[torch.Tensor] = None
 
 
 def _build_gdn_mis_batch_tensors(
@@ -121,6 +131,7 @@ def _build_gdn_mis_batch_tensors(
     item_requests: torch.Tensor,
     num_requests: int,
     device: torch.device,
+    flashinfer: bool,
 ) -> GDNMISBatchTensors:
     if (
         cache_indices.ndim != 1
@@ -141,6 +152,37 @@ def _build_gdn_mis_batch_tensors(
         item_has_initial_states=torch.ones(
             item_requests.numel(), dtype=torch.bool, device=device
         ),
+        item_final_state_indices=(
+            cache_indices.new_full((item_requests.numel(),), -1) if flashinfer else None
+        ),
+    )
+
+
+def _build_gdn_mis_chunk_tables(
+    *, lengths: list[int], device: torch.device
+) -> GDNMISChunkTables:
+    cu_seqlens = list(accumulate(lengths, initial=0))
+    chunk_counts = [
+        (length + GDN_CHUNK_SIZE - 1) // GDN_CHUNK_SIZE for length in lengths
+    ]
+    offsets = list(accumulate(chunk_counts, initial=0))
+    # The state writer and output kernel must agree on sequence-major chunk rows.
+    indices = [
+        index
+        for seq, count in enumerate(chunk_counts)
+        for chunk in range(count)
+        for index in (seq, chunk)
+    ]
+    packed = torch.tensor(
+        cu_seqlens + indices + offsets, dtype=torch.int32, device="cpu"
+    ).to(device, non_blocking=True)
+    cu_seqlens_gpu, indices_gpu, offsets_gpu = packed.split(
+        [len(cu_seqlens), len(indices), len(offsets)]
+    )
+    return GDNMISChunkTables(
+        cu_seqlens=cu_seqlens_gpu,
+        indices=indices_gpu.view(-1, 2),
+        offsets=offsets_gpu,
     )
 
 
@@ -148,6 +190,8 @@ def build_gdn_mis_metadata(
     forward_batch: ForwardBatch,
     *,
     cache_indices: Optional[torch.Tensor] = None,
+    flashinfer: bool = False,
+    branch_conv_tile_rows: Optional[int] = None,
 ) -> GDNMISMetadata:
     """Build compact query/item segments from request-local MIS delimiters."""
     if not forward_batch.is_prefill_only:
@@ -175,6 +219,7 @@ def build_gdn_mis_metadata(
     item_token_indices: list[int] = []
     item_seq_lens_cpu: list[int] = []
     item_request_indices: list[int] = []
+    item_conv_blocks = []
 
     request_start = 0
     for request_idx, (seq_len, request_delimiters) in enumerate(
@@ -202,6 +247,19 @@ def build_gdn_mis_metadata(
         branch_ends = delimiters[1:] + [seq_len]
         for branch_start, branch_end in zip(delimiters, branch_ends):
             branch_len = branch_end - branch_start
+            if branch_conv_tile_rows is not None:
+                for offset in range(0, branch_len, branch_conv_tile_rows):
+                    src = request_start + branch_start + offset
+                    item_conv_blocks.append(
+                        (
+                            src,
+                            len(item_token_indices) + offset,
+                            min(branch_conv_tile_rows, branch_len - offset),
+                            request_start,
+                            request_start + query_len if offset == 0 else src,
+                            int(offset == 0),
+                        )
+                    )
             item_token_indices.extend(
                 range(request_start + branch_start, request_start + branch_end)
             )
@@ -215,14 +273,6 @@ def build_gdn_mis_metadata(
     def _indices(values: list[int], dtype: torch.dtype) -> torch.Tensor:
         return torch.tensor(values, dtype=dtype, device=device)
 
-    def _cu_seqlens(lengths: list[int]) -> torch.Tensor:
-        result = torch.zeros(len(lengths) + 1, dtype=torch.int32, device=device)
-        if lengths:
-            result[1:] = torch.tensor(lengths, dtype=torch.int32, device=device).cumsum(
-                dim=0
-            )
-        return result
-
     query_requests = _indices(query_request_indices, torch.int64)
     item_requests = _indices(item_request_indices, torch.int64)
     batch_tensors = None
@@ -233,27 +283,44 @@ def build_gdn_mis_metadata(
             item_requests=item_requests,
             num_requests=len(seq_lens),
             device=device,
+            flashinfer=flashinfer,
         )
     return GDNMISMetadata(
         query_token_indices=_indices(query_token_indices, torch.int64),
-        query_cu_seqlens=_cu_seqlens(query_seq_lens_cpu),
+        query_chunks=_build_gdn_mis_chunk_tables(
+            lengths=query_seq_lens_cpu, device=device
+        ),
         query_seq_lens_cpu=query_seq_lens_cpu,
         query_request_indices=query_requests,
         item_token_indices=_indices(item_token_indices, torch.int64),
-        item_cu_seqlens=_cu_seqlens(item_seq_lens_cpu),
+        item_chunks=_build_gdn_mis_chunk_tables(
+            lengths=item_seq_lens_cpu, device=device
+        ),
         item_seq_lens_cpu=item_seq_lens_cpu,
         item_request_indices=item_requests,
         batch_tensors=batch_tensors,
+        item_conv_blocks=(
+            torch.tensor(item_conv_blocks, dtype=torch.int32, device="cpu")
+            .view(-1, 6)
+            .to(device, non_blocking=True)
+            if branch_conv_tile_rows is not None
+            else None
+        ),
     )
 
 
 def validate_gdn_mis_backend(prefill_backend: LinearAttnKernelBackend) -> None:
     if not get_exec().features.enable_mis:
         return
-    if not prefill_backend.is_triton():
+    hopper_flashinfer = (
+        prefill_backend.is_flashinfer()
+        and is_cuda()
+        and torch.cuda.get_device_capability()[0] == 9
+    )
+    if not prefill_backend.is_triton() and not hopper_flashinfer:
         raise ValueError(
             "GDN multi-item scoring requires the Triton linear-attention prefill "
-            "backend. Set --linear-attn-prefill-backend triton."
+            "backend or FlashInfer on Hopper."
         )
     if get_memory().enable_page_major_kv_layout:
         raise ValueError("GDN multi-item scoring does not support page-major layout")
@@ -286,41 +353,54 @@ elif is_xpu():
 
 
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
-    """FlashInfer for the narrow SM90/SM100 GDN prefill domains we validated, else None."""
+    """Select FlashInfer for supported GDN prefill configurations."""
+    exec_config = get_exec()
     sm_major = torch.cuda.get_device_capability()[0] if is_cuda() else 0
     if (
-        get_exec().mamba.linear_attn_prefill_backend is not None
-        or get_exec().mamba.linear_attn_backend != "triton"
-        or get_exec().deterministic.enable_deterministic_inference
+        exec_config.mamba.linear_attn_prefill_backend is not None
+        or exec_config.mamba.linear_attn_backend != "triton"
+        or exec_config.deterministic.enable_deterministic_inference
         or sm_major not in (9, 10)
     ):
         return None
 
-    # SM100 runs the CUDA>=13 CuTe-DSL chunk kernel on a bf16 state pool;
-    # SM90 runs the fused Hopper kernel on an fp32 state pool and tolerates
-    # larger chunks. Everything outside these validated domains keeps Triton.
-    cuda_version = torch.version.cuda
-    if sm_major == 10:
-        if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
+    is_mis = exec_config.features.enable_mis
+    if is_mis:
+        # MIS disables chunked prefill. The measured Hopper path uses a shared
+        # FP32 state slot and skips candidate writeback via indexed prefill.
+        if sm_major != 9 or model_runner.dtype != torch.float16:
             return None
-        max_chunk = 8192
-        expected_state_dtype = torch.bfloat16
-    else:
-        max_chunk = 32768
         expected_state_dtype = torch.float32
+    else:
+        cuda_version = torch.version.cuda
+        if sm_major == 10:
+            if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
+                return None
+            max_chunk, expected_state_dtype = 8192, torch.bfloat16
+        else:
+            max_chunk, expected_state_dtype = 32768, torch.float32
 
-    chunk_size = get_schedule().chunked_prefill_size
+        schedule = get_schedule()
+        chunk_size = schedule.chunked_prefill_size
+        if (
+            schedule.enable_dynamic_chunking
+            or chunk_size is None
+            or not 1 <= chunk_size <= max_chunk
+        ):
+            return None
+
     config = hybrid_gdn_config(model_runner.model_config)
     if (
-        get_schedule().enable_dynamic_chunking
-        or chunk_size is None
-        or not 1 <= chunk_size <= max_chunk
-        or getattr(config, "linear_key_head_dim", None) != 128
+        getattr(config, "linear_key_head_dim", None) != 128
         or getattr(config, "linear_value_head_dim", None) != 128
-        or model_runner.token_to_kv_pool.layer_router.part_view(
-            STATE_PART
-        ).mamba_cache.temporal.dtype
-        != expected_state_dtype
+    ):
+        return None
+
+    temporal = model_runner.token_to_kv_pool.layer_router.part_view(
+        STATE_PART
+    ).mamba_cache.temporal
+    if temporal.dtype != expected_state_dtype or (
+        is_mis and temporal.shape[-3:] != (16, 128, 128)
     ):
         return None
 
@@ -666,6 +746,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
+    mis_uses_flashinfer: bool = False
+    mis_branch_conv_tile_rows: Optional[int] = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -706,6 +788,26 @@ class GDNAttnBackend(MambaAttnBackendBase):
             envs.SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES.get()
         )
         validate_gdn_mis_backend(backends.prefill)
+        self.mis_uses_flashinfer = self.enable_mis and backends.prefill.is_flashinfer()
+        if self.mis_uses_flashinfer and (
+            model_runner.dtype not in (torch.float16, torch.bfloat16)
+            or self.state_pool.mamba_cache.temporal.dtype != torch.float32
+        ):
+            raise ValueError(
+                "FlashInfer GDN MIS requires FP16/BF16 activations and an FP32 state pool"
+            )
+        if (
+            self.enable_mis
+            and is_cuda()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and model_runner.dtype == torch.float16
+            and self.conv_states_shape[-2:] == (6144, 3)
+            and self.state_pool.mamba_cache.conv[0].dtype
+            in (torch.float16, torch.bfloat16)
+        ):
+            from sglang.kernels.ops.mamba.mis_branch_conv import MIS_CONV_TILE_ROWS
+
+            self.mis_branch_conv_tile_rows = MIS_CONV_TILE_ROWS
         self.linear_attn_backends = backends
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
         # Sized past the pool for attn_tp-padded warmup/MLP-sync batches (see helper).
@@ -927,6 +1029,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             self.mis_metadata = build_gdn_mis_metadata(
                 forward_batch,
                 cache_indices=self.forward_metadata.mamba_cache_indices,
+                flashinfer=self.mis_uses_flashinfer,
+                branch_conv_tile_rows=self.mis_branch_conv_tile_rows,
             )
         if self.forward_metadata.has_mamba_track_mask:
             if getattr(self.forward_metadata, "mamba_track_mask_indices", None) is None:
@@ -1751,31 +1855,61 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_states=conv_states,
                 conv_cache_indices=batch_tensors.query_cache_indices,
                 has_initial_states=batch_tensors.query_has_initial_states,
-                query_start_loc=metadata.query_cu_seqlens,
+                chunks=metadata.query_chunks,
                 seq_lens_cpu=metadata.query_seq_lens_cpu,
                 ssm_states=ssm_states,
                 ssm_cache_indices=batch_tensors.query_cache_indices,
                 inplace_update=True,
                 out=output,
                 output_indices=metadata.query_token_indices,
+                final_state_indices=(
+                    batch_tensors.query_cache_indices
+                    if self.mis_uses_flashinfer
+                    else None
+                ),
             )
 
-        item_conv_states = conv_states[batch_tensors.item_ssm_indices]
+        if (
+            metadata.item_conv_blocks is not None
+            and mixed_qkv.dtype == torch.float16
+            and mixed_qkv.stride(1) == 1
+            and layer.conv_weights.shape == (mixed_qkv.shape[1], 4)
+            and layer.conv_weights.dtype == mixed_qkv.dtype
+            and layer.activation in (None, "silu", "swish")
+        ):
+            from sglang.kernels.ops.mamba.mis_branch_conv import (
+                mis_branch_causal_conv1d,
+            )
+
+            item_qkv = mis_branch_causal_conv1d(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                block_table=metadata.item_conv_blocks,
+                output_rows=metadata.item_token_indices.numel(),
+                cache_dtype=conv_states.dtype,
+                activation=layer.activation,
+            )
+            item_conv_states = None
+        else:
+            item_qkv = mixed_qkv[metadata.item_token_indices]
+            item_conv_states = conv_states[batch_tensors.item_ssm_indices]
         self._forward_mis_segments(
             layer=layer,
-            mixed_qkv=mixed_qkv[metadata.item_token_indices],
+            mixed_qkv=item_qkv,
             a=a,
             b=b,
             conv_states=item_conv_states,
             conv_cache_indices=batch_tensors.item_conv_indices,
             has_initial_states=batch_tensors.item_has_initial_states,
-            query_start_loc=metadata.item_cu_seqlens,
+            chunks=metadata.item_chunks,
             seq_lens_cpu=metadata.item_seq_lens_cpu,
             ssm_states=ssm_states,
             ssm_cache_indices=batch_tensors.item_ssm_indices,
             inplace_update=False,
             out=output,
             output_indices=metadata.item_token_indices,
+            final_state_indices=batch_tensors.item_final_state_indices,
         )
         return output
 
@@ -1786,28 +1920,30 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
-        conv_states: torch.Tensor,
+        conv_states: Optional[torch.Tensor],
         conv_cache_indices: torch.Tensor,
         has_initial_states: torch.Tensor,
-        query_start_loc: torch.Tensor,
+        chunks: GDNMISChunkTables,
         seq_lens_cpu: list[int],
         ssm_states: torch.Tensor,
         ssm_cache_indices: torch.Tensor,
         inplace_update: bool,
         out: Optional[torch.Tensor] = None,
         output_indices: torch.Tensor,
+        final_state_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        mixed_qkv = causal_conv1d_fn(
-            mixed_qkv.transpose(0, 1),
-            layer.conv_weights,
-            layer.bias,
-            activation=layer.activation,
-            conv_states=conv_states,
-            has_initial_state=has_initial_states,
-            cache_indices=conv_cache_indices,
-            query_start_loc=query_start_loc,
-            seq_lens_cpu=seq_lens_cpu,
-        ).transpose(0, 1)
+        if conv_states is not None:
+            mixed_qkv = causal_conv1d_fn(
+                mixed_qkv.transpose(0, 1),
+                layer.conv_weights,
+                layer.bias,
+                activation=layer.activation,
+                conv_states=conv_states,
+                has_initial_state=has_initial_states,
+                cache_indices=conv_cache_indices,
+                query_start_loc=chunks.cu_seqlens,
+                seq_lens_cpu=seq_lens_cpu,
+            ).transpose(0, 1)
 
         qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
         qk_normalized = False
@@ -1839,6 +1975,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             b = b[output_indices]
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
+        flashinfer_options = (
+            {}
+            if final_state_indices is None
+            else {
+                "mis_final_state_indices": final_state_indices,
+                "mis_max_seq_len": max(seq_lens_cpu),
+            }
+        )
         output, _, _ = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1847,11 +1991,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
             beta=beta,
             ssm_states=ssm_states,
             cache_indices=ssm_cache_indices,
-            query_start_loc=query_start_loc,
+            query_start_loc=chunks.cu_seqlens,
+            chunk_indices=chunks.indices,
+            chunk_offsets=chunks.offsets,
             inplace_update=inplace_update,
             out=out,
             output_indices=output_indices,
             use_qk_l2norm_in_kernel=not qk_normalized,
+            **flashinfer_options,
         )
         return output
 

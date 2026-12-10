@@ -139,6 +139,8 @@ class TestGDNMISMetadata(CustomTestCase):
                         (query["out"], item["out"]),
                         (query["output_indices"], metadata.query_token_indices),
                         (item["output_indices"], metadata.item_token_indices),
+                        (query["chunks"], metadata.query_chunks),
+                        (item["chunks"], metadata.item_chunks),
                     ):
                         self.assertIs(actual, expected)
             batch.multi_item_delimiter_indices = None
@@ -212,7 +214,7 @@ class TestGDNMISMetadata(CustomTestCase):
             torch.tensor([9, 10, 11, 12], dtype=torch.int64),
         )
         torch.testing.assert_close(
-            metadata.query_cu_seqlens,
+            metadata.query_chunks.cu_seqlens,
             torch.tensor([0, 4], dtype=torch.int32),
         )
         torch.testing.assert_close(
@@ -224,12 +226,44 @@ class TestGDNMISMetadata(CustomTestCase):
             torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15], dtype=torch.int64),
         )
         torch.testing.assert_close(
-            metadata.item_cu_seqlens,
+            metadata.item_chunks.cu_seqlens,
             torch.tensor([0, 3, 8, 9, 11, 12], dtype=torch.int32),
         )
         torch.testing.assert_close(
             metadata.item_request_indices,
             torch.tensor([0, 0, 0, 1, 1], dtype=torch.int64),
+        )
+
+    def test_chunk_rows_match_state_offsets_across_item_boundaries(self):
+        batch = self._batch()
+        batch.input_ids = torch.empty(196, dtype=torch.int64)
+        batch.extend_seq_lens_cpu = [196]
+        batch.extend_prefix_lens_cpu = [0]
+        batch.multi_item_delimiter_indices = [torch.tensor([66, 130, 195])]
+
+        metadata = build_gdn_mis_metadata(batch)
+
+        self.assertEqual(metadata.query_chunks.indices.tolist(), [[0, 0], [0, 1]])
+        self.assertEqual(metadata.query_chunks.offsets.tolist(), [0, 2])
+        self.assertEqual(
+            metadata.item_chunks.indices.tolist(), [[0, 0], [1, 0], [1, 1], [2, 0]]
+        )
+        self.assertEqual(metadata.item_chunks.offsets.tolist(), [0, 1, 3, 4])
+
+    def test_item_conv_plan_keeps_history_at_the_shared_query_boundary(self):
+        metadata = build_gdn_mis_metadata(self._batch(), branch_conv_tile_rows=4)
+        self.assertEqual(
+            metadata.item_conv_blocks.tolist(),
+            [
+                [3, 0, 2, 0, 3, 1],
+                [5, 2, 4, 0, 3, 1],
+                [9, 6, 2, 0, 9, 0],
+                [11, 8, 1, 0, 3, 1],
+                [12, 9, 1, 12, 12, 1],
+                [13, 10, 4, 12, 12, 1],
+                [17, 14, 2, 12, 17, 0],
+                [19, 16, 1, 12, 12, 1],
+            ],
         )
 
     def test_rejects_sequence_lengths_beyond_input(self):

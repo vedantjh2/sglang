@@ -6,7 +6,12 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import (
+    CUDA_ONLY,
+    CapabilityRequirement,
+    KernelBackend,
+    KernelSpec,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -39,6 +44,16 @@ register_kernel(
         target=(
             "sglang.kernels.ops.mamba.causal_conv1d_triton:"
             "_CAUSAL_CONV1D_OP.forward_triton"
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.mis_branch_causal_conv1d",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.mamba.mis_branch_conv:mis_branch_causal_conv1d",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
         ),
     )
 )

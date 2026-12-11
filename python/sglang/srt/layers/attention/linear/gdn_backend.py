@@ -50,7 +50,10 @@ from sglang.srt.layers.attention.linear.utils import (
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
-from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.layers.radix_linear_attention import (
+    MISGatedOutput,
+    RadixLinearAttention,
+)
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -355,9 +358,6 @@ elif is_xpu():
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     """Select FlashInfer for supported GDN prefill configurations."""
     exec_config = get_exec()
-    # FlashInfer recurrence can change the ordering of close MIS scores.
-    if exec_config.features.enable_mis:
-        return None
     sm_major = torch.cuda.get_device_capability()[0] if is_cuda() else 0
     if (
         exec_config.mamba.linear_attn_prefill_backend is not None
@@ -367,34 +367,44 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     ):
         return None
 
-    cuda_version = torch.version.cuda
-    if sm_major == 10:
-        if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
+    enable_mis = exec_config.features.enable_mis
+    expected_state_dtype = torch.float32
+    if enable_mis:
+        if sm_major != 9 or model_runner.dtype != torch.float16:
             return None
-        max_chunk, expected_state_dtype = 8192, torch.bfloat16
     else:
-        max_chunk, expected_state_dtype = 32768, torch.float32
-
-    schedule = get_schedule()
-    chunk_size = schedule.chunked_prefill_size
-    if (
-        schedule.enable_dynamic_chunking
-        or chunk_size is None
-        or not 1 <= chunk_size <= max_chunk
-    ):
-        return None
+        max_chunk = 32768
+        if sm_major == 10:
+            cuda_version = torch.version.cuda
+            if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
+                return None
+            max_chunk, expected_state_dtype = 8192, torch.bfloat16
+        schedule = get_schedule()
+        chunk_size = schedule.chunked_prefill_size
+        if (
+            schedule.enable_dynamic_chunking
+            or chunk_size is None
+            or not 1 <= chunk_size <= max_chunk
+        ):
+            return None
 
     config = hybrid_gdn_config(model_runner.model_config)
     if (
         getattr(config, "linear_key_head_dim", None) != 128
         or getattr(config, "linear_value_head_dim", None) != 128
+        or (
+            enable_mis
+            and (config.model_type != "qwen3_5_text" or config.hidden_size != 1024)
+        )
     ):
         return None
 
     temporal = model_runner.token_to_kv_pool.layer_router.part_view(
         STATE_PART
     ).mamba_cache.temporal
-    if temporal.dtype != expected_state_dtype:
+    if temporal.dtype != expected_state_dtype or (
+        enable_mis and temporal.shape[-3:] != (16, 128, 128)
+    ):
         return None
 
     from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
@@ -1566,6 +1576,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_states=conv_states,
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
+                gated_output=kwargs.get("mis_gated_output"),
             )
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
@@ -1825,6 +1836,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         conv_states: torch.Tensor,
         ssm_states: torch.Tensor,
         cache_indices: torch.Tensor,
+        gated_output: Optional[MISGatedOutput] = None,
     ) -> torch.Tensor:
         metadata = self.mis_metadata
         assert metadata is not None
@@ -1860,6 +1872,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     if self.mis_uses_flashinfer
                     else None
                 ),
+                gated_output=gated_output,
             )
 
         if (
@@ -1903,6 +1916,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             out=output,
             output_indices=metadata.item_token_indices,
             final_state_indices=batch_tensors.item_final_state_indices,
+            gated_output=gated_output,
         )
         return output
 
@@ -1924,6 +1938,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         out: Optional[torch.Tensor] = None,
         output_indices: torch.Tensor,
         final_state_indices: Optional[torch.Tensor] = None,
+        gated_output: Optional[MISGatedOutput] = None,
     ) -> torch.Tensor:
         if conv_states is not None:
             mixed_qkv = causal_conv1d_fn(
@@ -1974,6 +1989,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             else {
                 "mis_final_state_indices": final_state_indices,
                 "mis_max_seq_len": max(seq_lens_cpu),
+                "mis_gated_output": gated_output,
             }
         )
         output, _, _ = self.kernel_dispatcher.extend(

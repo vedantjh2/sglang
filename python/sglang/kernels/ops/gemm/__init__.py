@@ -205,7 +205,7 @@ register_kernel(
         op="gemm.dual_gemm_swiglu",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.cutedsl_dual_gemm:dual_gemm_swiglu",
-        capabilities=_SM10X,
+        capabilities=_SM90 | _SM10X,
     )
 )
 register_kernel(

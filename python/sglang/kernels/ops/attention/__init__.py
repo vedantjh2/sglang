@@ -588,6 +588,16 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     )
 )
+register_kernel(
+    KernelSpec(
+        op="attention.mis_branch_gdn_prepare",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.linear.mis_branch_prepare:mis_branch_gdn_prepare",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
 # tcgen05 + TMEM: datacenter Blackwell only (SM100 / SM103), not SM120.
 for _mod, _fn in [
     ("linear.gdn_blackwell", "chunk_gated_delta_rule_cutedsl"),

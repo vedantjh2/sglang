@@ -210,6 +210,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="gemm.dual_gemm_swiglu",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.gemm.triton_dual_gemm_swiglu:dual_gemm_swiglu",
+        capabilities=_SM90,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="gemm.dual_gemm_swiglu_fp8",
         backend=KernelBackend.CUTE_DSL,
         target="sglang.kernels.ops.gemm.cutedsl_dual_gemm:dual_gemm_swiglu_fp8",
@@ -307,11 +315,11 @@ def dual_gemm_swiglu_fp8(
 def dual_gemm_swiglu(
     x: torch.Tensor,
     gate_up_weight: torch.Tensor,
+    *,
+    backend: KernelBackend = KernelBackend.CUTE_DSL,
 ) -> torch.Tensor:
     """Fuse BF16/FP16 gate/up projections followed by SwiGLU."""
-    return get_kernel("gemm.dual_gemm_swiglu", KernelBackend.CUTE_DSL)(
-        x, gate_up_weight
-    )
+    return get_kernel("gemm.dual_gemm_swiglu", backend)(x, gate_up_weight)
 
 
 def bmm_fp8(

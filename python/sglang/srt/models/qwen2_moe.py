@@ -228,7 +228,17 @@ class Qwen2MoeMLP(nn.Module):
     def forward(
         self,
         x,
+        *,
+        fuse_hopper_mis: bool = False,
     ):
+        if fuse_hopper_mis and self._can_fuse_hopper_mis(x):
+            from sglang.kernels.ops.gemm import dual_gemm_swiglu
+            from sglang.kernels.spec import KernelBackend
+
+            x = dual_gemm_swiglu(
+                x, self.gate_up_proj.weight, backend=KernelBackend.TRITON
+            )
+            return self.down_proj(x)[0]
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
@@ -236,6 +246,30 @@ class Qwen2MoeMLP(nn.Module):
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+    def _can_fuse_hopper_mis(self, x) -> bool:
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        projection = self.gate_up_proj
+        if (
+            type(projection) is not MergedColumnParallelLinear
+            or type(projection.quant_method) is not UnquantizedLinearMethod
+            or projection.bias is not None
+            or not isinstance(x, torch.Tensor)
+            or x.ndim != 2
+            or x.shape[0] < 1024
+            or x.shape[1] != 1024
+            or x.dtype != torch.float16
+            or not x.is_contiguous()
+        ):
+            return False
+        w = projection.weight
+        return (
+            w.shape == (7168, 1024)
+            and w.dtype == x.dtype
+            and w.device == x.device
+            and w.is_contiguous()
+        )
 
 
 def _smallm_router_topk_output(block, hidden_states):

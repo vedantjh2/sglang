@@ -355,6 +355,9 @@ elif is_xpu():
 def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     """Select FlashInfer for supported GDN prefill configurations."""
     exec_config = get_exec()
+    # FlashInfer recurrence can change the ordering of close MIS scores.
+    if exec_config.features.enable_mis:
+        return None
     sm_major = torch.cuda.get_device_capability()[0] if is_cuda() else 0
     if (
         exec_config.mamba.linear_attn_prefill_backend is not None
@@ -364,30 +367,22 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     ):
         return None
 
-    is_mis = exec_config.features.enable_mis
-    if is_mis:
-        # MIS disables chunked prefill. The measured Hopper path uses a shared
-        # FP32 state slot and skips candidate writeback via indexed prefill.
-        if sm_major != 9 or model_runner.dtype != torch.float16:
+    cuda_version = torch.version.cuda
+    if sm_major == 10:
+        if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
             return None
-        expected_state_dtype = torch.float32
+        max_chunk, expected_state_dtype = 8192, torch.bfloat16
     else:
-        cuda_version = torch.version.cuda
-        if sm_major == 10:
-            if cuda_version is None or int(cuda_version.split(".", 1)[0]) < 13:
-                return None
-            max_chunk, expected_state_dtype = 8192, torch.bfloat16
-        else:
-            max_chunk, expected_state_dtype = 32768, torch.float32
+        max_chunk, expected_state_dtype = 32768, torch.float32
 
-        schedule = get_schedule()
-        chunk_size = schedule.chunked_prefill_size
-        if (
-            schedule.enable_dynamic_chunking
-            or chunk_size is None
-            or not 1 <= chunk_size <= max_chunk
-        ):
-            return None
+    schedule = get_schedule()
+    chunk_size = schedule.chunked_prefill_size
+    if (
+        schedule.enable_dynamic_chunking
+        or chunk_size is None
+        or not 1 <= chunk_size <= max_chunk
+    ):
+        return None
 
     config = hybrid_gdn_config(model_runner.model_config)
     if (
@@ -399,9 +394,7 @@ def flashinfer_gdn_prefill_default(model_runner: ModelRunner) -> Optional[str]:
     temporal = model_runner.token_to_kv_pool.layer_router.part_view(
         STATE_PART
     ).mamba_cache.temporal
-    if temporal.dtype != expected_state_dtype or (
-        is_mis and temporal.shape[-3:] != (16, 128, 128)
-    ):
+    if temporal.dtype != expected_state_dtype:
         return None
 
     from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (

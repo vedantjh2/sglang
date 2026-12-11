@@ -52,8 +52,6 @@ def make_runner(
     testcase,
     *,
     state_dtype=torch.bfloat16,
-    activation_dtype=torch.float16,
-    state_heads=16,
     key_dim=128,
     value_dim=128,
     **arg_overrides,
@@ -75,7 +73,6 @@ def make_runner(
 
     return SimpleNamespace(
         server_args=args,
-        dtype=activation_dtype,
         model_config=SimpleNamespace(),
         hybrid_gdn_config=SimpleNamespace(
             linear_key_head_dim=key_dim,
@@ -85,11 +82,7 @@ def make_runner(
             layer_router=SimpleNamespace(
                 part_view=lambda part: SimpleNamespace(
                     mamba_cache=SimpleNamespace(
-                        temporal=torch.empty(
-                            (1, state_heads, value_dim, key_dim),
-                            dtype=state_dtype,
-                            device="meta",
-                        )
+                        temporal=SimpleNamespace(dtype=state_dtype)
                     )
                 )
             )
@@ -296,40 +289,13 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
     def test_selects_flashinfer_for_supported_sm100_gdn(self):
         self.assertEqual(self.apply_policy(make_runner(self)), "flashinfer")
 
-    def test_selects_flashinfer_for_hopper_mis_without_chunking(self):
-        runner = make_runner(
-            self, enable_mis=True, chunked_prefill_size=-1, state_dtype=torch.float32
-        )
+    def test_mis_keeps_triton_on_hopper(self):
+        runner = make_runner(self, enable_mis=True, state_dtype=torch.float32)
         backends = resolve_linear_attn_backends(
             prefill_default=self.apply_policy(runner, capability=(9, 0))
         )
-        self.assertIs(backends.prefill, LinearAttnKernelBackend.FLASHINFER)
+        self.assertIs(backends.prefill, LinearAttnKernelBackend.TRITON)
         self.assertIs(backends.decode, LinearAttnKernelBackend.TRITON)
-
-    def test_mis_keeps_triton_outside_the_measured_domain(self):
-        cases = (
-            ({"linear_attn_prefill_backend": "triton"}, {}),
-            ({"enable_deterministic_inference": True}, {}),
-            ({"activation_dtype": torch.bfloat16}, {}),
-            ({"state_dtype": torch.bfloat16}, {}),
-            ({"state_heads": 8}, {}),
-            ({}, {"capability": (10, 0)}),
-            ({}, {"flashinfer_available": False}),
-        )
-        for overrides, hardware in cases:
-            with self.subTest(overrides=overrides, hardware=hardware):
-                args = dict(
-                    enable_mis=True,
-                    chunked_prefill_size=-1,
-                    state_dtype=torch.float32,
-                )
-                args.update(overrides)
-                target = {"capability": (9, 0), **hardware}
-                runner = make_runner(self, **args)
-                backends = resolve_linear_attn_backends(
-                    prefill_default=self.apply_policy(runner, **target)
-                )
-                self.assertIs(backends.prefill, LinearAttnKernelBackend.TRITON)
 
     def test_selects_flashinfer_for_radix_cache_strategies(self):
         for strategy in ("no_buffer", "extra_buffer", "extra_buffer_lazy"):
